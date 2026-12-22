@@ -19,13 +19,16 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { StrictMode } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../test/render";
 import { makeThreadFixture } from "~/test-fixtures";
+import { useEnvironmentQuery } from "~/state/query";
 
 type ResultAtom<A> = Atom.Atom<AsyncResult.AsyncResult<A, Error>>;
 
@@ -41,6 +44,8 @@ const state = vi.hoisted(() => ({
     trackedFolders?: ReadonlyArray<unknown>;
   },
   toolCallItem: null as unknown,
+  items: new Map<string, unknown>(),
+  detailQueries: new Map<string, Atom.Atom<AsyncResult.AsyncResult<{ item: unknown }, unknown>>>(),
   session: null as ResultAtom<unknown> | null,
   detailTarget: null as unknown,
   config: null as unknown as Atom.Atom<{ scratchWorkspaceRoot: string | null }>,
@@ -110,12 +115,16 @@ vi.mock("~/state/queries", () => ({
     if (options?.enabled) state.checkpointDiffReads += 1;
     return { data: state.checkpointDiff, error: null, isPending: false };
   },
-  useTurnItemDetail: (target: unknown) => {
+  useTurnItemDetail: (target: { itemId: string } | null) => {
     state.detailTarget = target;
     if (target !== null) state.turnItemDetailReads += 1;
+    const query = target && state.detailQueries.get(target.itemId);
+    const result = useEnvironmentQuery(query ?? null);
+    if (query) return result;
+    const item = (target && state.items.get(target.itemId)) ?? state.toolCallItem;
     return {
-      data: state.toolCallItem ? { item: state.toolCallItem } : null,
-      error: null,
+      data: item ? { item } : null,
+      error: item instanceof Error ? item.message : null,
       isPending: false,
     };
   },
@@ -230,6 +239,8 @@ function setup(failedBaseRef: string | null) {
   state.statusByCwd.clear();
   state.taskFolder = null;
   state.toolCallItem = null;
+  state.items.clear();
+  state.detailQueries.clear();
   state.checkpoints = [];
   state.checkpointDiff = null;
   state.checkpointDiffReads = 0;
@@ -648,6 +659,138 @@ it.each([
   },
 );
 
+it("checks visible edits before expansion and prioritizes opened files over background reads", async () => {
+  using context = setup("origin/orphan");
+  const edit = (id: string) => ({
+    sessionCwd: cwd,
+    threadId: context.threadRef.threadId,
+    itemId: TurnItemId.make(id),
+    revision: "2026-06-20T00:00:00.000Z",
+  });
+  const paths = ["first", ...Array.from({ length: 50 }, (_, index) => String(index)), "last"];
+  state.session = Atom.make(
+    AsyncResult.success({
+      files: paths.map((path) => ({
+        path,
+        outside: false,
+        edits: path === "last" ? [edit("49"), edit("patch")] : [edit(path)],
+      })),
+    }),
+  );
+  for (const path of paths) {
+    state.items.set(path, {
+      type: "file_change",
+      status: "completed",
+      fileName: path,
+      diffStr: " ",
+    });
+  }
+  state.items.set("3", new Error("Persistent failure"));
+  state.items.set("4", new Error("Background request failed"));
+  state.items.set("49", {
+    type: "file_change",
+    status: "completed",
+    changes: [{ path: "49" }, { path: "last" }],
+  });
+  state.items.set("patch", {
+    type: "file_change",
+    fileName: "last",
+    diffStr: "--- a/last\n+++ b/last\n@@ -1 +1 @@\n-before\n+after\n",
+  });
+  const gates = new Map(["0", "1", "2", "patch"].map((id) => [id, Promise.withResolvers<void>()]));
+  const requests: string[] = [];
+  let outstanding = 0;
+  let peak = 0;
+  for (const id of state.items.keys()) {
+    state.detailQueries.set(
+      id,
+      Atom.make(
+        Effect.tryPromise({
+          try: async () => {
+            requests.push(id);
+            peak = Math.max(peak, ++outstanding);
+            await gates.get(id)?.promise;
+            outstanding--;
+            const item = state.items.get(id);
+            if (item instanceof Error) throw item;
+            return { item };
+          },
+          catch: (cause) => ({ _tag: "DetailFailed", cause }),
+        }),
+      ).pipe(Atom.keepAlive),
+    );
+  }
+  useDiffPanelStore.getState().selectSession(context.threadRef);
+  await using screen = await render(
+    <StrictMode>
+      <RegistryContext.Provider value={context.registry}>
+        <div className="flex h-[480px] flex-col">
+          <DiffPanel
+            threadRef={context.threadRef}
+            composerDraftTarget={context.threadRef}
+            workspaceMutationId={null}
+            visible
+          />
+        </div>
+      </RegistryContext.Provider>
+    </StrictMode>,
+  );
+  const first = screen.getByRole("button", { name: /first No diff recorded/ });
+  await expect.element(first).toHaveAttribute("aria-expanded", "false");
+  expect(requests).toEqual(["first", "0", "1", "2"]);
+  for (const name of ["24", "40", "3"]) {
+    const header = screen.getByRole("button", { name, exact: true });
+    header.element().scrollIntoView();
+    await expect.element(header).toBeInViewport();
+  }
+  await userEvent.click(screen.getByRole("button", { name: "7", exact: true }));
+  expect(outstanding).toBe(3);
+  gates.get("0")!.resolve();
+  await expect
+    .element(screen.getByText("This file change was recorded without a diff."))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /This thread.*No diff recorded/ }))
+    .toBeVisible();
+  expect(requests[4]).toBe("7");
+  await userEvent.click(screen.getByRole("button", { name: /^7 No diff recorded/ }));
+  await expect.element(screen.getByRole("button", { name: /^5 No diff recorded/ })).toBeVisible();
+  gates.set("3", Promise.withResolvers<void>());
+  gates.set("4", Promise.withResolvers<void>());
+  state.items.set("4", { type: "file_change", fileName: "4", newStr: "recovered" });
+  await userEvent.click(screen.getByRole("button", { name: "4", exact: true }));
+  await expect.element(screen.getByText("Loading diff…")).toBeVisible();
+  await vi.waitFor(() => expect(requests.filter((id) => id === "4")).toHaveLength(2));
+  await userEvent.click(screen.getByRole("button", { name: "3", exact: true }));
+  expect(requests.filter((id) => id === "3")).toHaveLength(1);
+  gates.get("4")!.resolve();
+  await expect.element(screen.getByText("recovered")).toBeVisible();
+  await vi.waitFor(() => expect(requests.filter((id) => id === "3")).toHaveLength(2));
+  await expect.element(screen.getByText("Loading diff…")).toBeVisible();
+  gates.get("3")!.resolve();
+  await expect.element(screen.getByText("Couldn't load this diff.")).toBeVisible();
+  expect(requests.filter((id) => id === "3")).toHaveLength(2);
+  expect(requests.filter((id) => id === "4")).toHaveLength(2);
+  gates.get("1")!.resolve();
+  gates.get("2")!.resolve();
+  expect(requests).not.toContain("patch");
+  screen.getByText("last", { exact: true }).element().scrollIntoView();
+  await expect.element(screen.getByRole("button", { name: /^49 No diff recorded/ })).toBeVisible();
+  expect(requests.filter((id) => id === "49")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "last", exact: true }).element()).toBeVisible();
+  gates.get("patch")!.resolve();
+  const last = screen.getByRole("button", { name: /last Some edits have no diff/ });
+  await expect.element(last).toHaveAttribute("aria-expanded", "false");
+  await userEvent.click(last);
+  await expect.element(screen.getByText("after", { exact: true })).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /This thread.*Some edits have no diff/ }))
+    .toBeVisible();
+  await userEvent.click(last);
+  await expect.element(last).toHaveAttribute("aria-expanded", "false");
+  expect(peak).toBe(3);
+});
+
 it.each(["/repo/apps/web", "/child"])(
   "opens an unopened child's session edit in %s",
   async (sessionCwd) => {
@@ -708,7 +851,6 @@ it.each(["/repo/apps/web", "/child"])(
         </div>
       </RegistryContext.Provider>,
     );
-    expect(state.turnItemDetailReads).toBe(0);
     const file = screen.getByRole("button", { name: new RegExp(path) });
     await userEvent.click(file);
     const child = screen.getByRole("button", { name: /Idle child/ });
@@ -1215,6 +1357,13 @@ it("keeps session files and previews independent of the selected Git base", asyn
       })),
     }),
   );
+  state.items.set("notes", { type: "file_change", fileName: "notes", newStr: "recorded notes" });
+  state.items.set("b/src/foo", {
+    type: "file_change",
+    fileName: "b/src/foo",
+    changes: [{ path: "b/src/foo" }, { path: "src/foo" }],
+    newStr: "ambiguous",
+  });
   state.toolCallItem = {
     type: "file_change",
     fileName: "src/foo",
@@ -1246,15 +1395,8 @@ it("keeps session files and previews independent of the selected Git base", asyn
   await userEvent.click(screen.getByRole("button", { name: /This thread/ }));
   await expect.element(screen.getByText("after", { exact: true })).not.toBeInTheDocument();
   await userEvent.click(file);
-  state.toolCallItem = { type: "file_change", fileName: "notes", newStr: "recorded notes" };
   await userEvent.click(screen.getByText("notes", { exact: true }));
   await expect.element(screen.getByText("recorded notes")).toBeVisible();
-  state.toolCallItem = {
-    type: "file_change",
-    fileName: "b/src/foo",
-    changes: [{ path: "b/src/foo" }, { path: "src/foo" }],
-    newStr: "ambiguous",
-  };
   await userEvent.click(screen.getByText("b/src/foo", { exact: true }));
   await expect.element(screen.getByText("No patch available for this selection.")).toBeVisible();
   await expect.element(screen.getByText("ambiguous")).not.toBeInTheDocument();

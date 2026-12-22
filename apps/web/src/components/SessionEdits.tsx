@@ -54,9 +54,19 @@ export function SessionEdits(props: SessionEditsProps) {
 function SessionEditsSnapshot(props: SessionEditsProps) {
   const { threadRef, cwd } = props;
   const [expanded, setExpanded] = useState(new Set<string>());
+  const panel = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(new Set<string>());
   const [details, setDetails] = useState(new Map<string, Detail>());
+  const [active, setActive] = useState(
+    new Map<string, { edit: SessionEdit; background: boolean }>(),
+  );
   const loaded = useStableCallback((key: string, detail: Detail) => {
-    setDetails((current) => (current.has(key) ? current : new Map(current).set(key, detail)));
+    setActive((current) => {
+      const next = new Map(current);
+      next.delete(key);
+      return next;
+    });
+    setDetails((current) => new Map(current).set(key, detail));
   });
   const gt = useGT();
   const atom = sessionEditCountAtom(threadRef, cwd);
@@ -78,18 +88,52 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
     setCount((current) => reconcileSessionEdits(current, start, cwd, error ? null : data));
   }, [data, error, isPending, setCount, cwd]);
   const visible = data?.files ?? [];
-  const pending = new Map<string, SessionEdit>();
-  for (const file of visible) {
-    if (!expanded.has(file.path)) continue;
-    for (const edit of file.edits) {
-      const key = editKey(edit);
-      if (!details.has(key)) pending.set(key, edit);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track file headers inside the scrolling panel, including after a fold changes layout.
+  useEffect(() => {
+    const root = panel.current;
+    if (!root || !data?.files.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setInView((current) => {
+          let next = current;
+          for (const entry of entries) {
+            const path = entry.target.getAttribute("data-session-path");
+            if (!path) continue;
+            const intersects = entry.isIntersecting && entry.intersectionRatio > 0;
+            if (next.has(path) === intersects) continue;
+            if (next === current) next = new Set(current);
+            if (intersects) next.add(path);
+            else next.delete(path);
+          }
+          return next;
+        });
+      },
+      { root, threshold: Number.EPSILON },
+    );
+    for (const header of root.querySelectorAll("[data-session-path]")) observer.observe(header);
+    return () => {
+      observer.disconnect();
+      setInView((current) => (current.size ? new Set() : current));
+    };
+  }, [data?.files]);
+  // Unmounting a loader leaves its cached query running. Reserve the slot until it settles.
+  const pending = new Map(active);
+  for (const background of [false, true]) {
+    for (const file of visible) {
       if (pending.size === 3) break;
+      if (background ? !inView.has(file.path) : !expanded.has(file.path)) continue;
+      for (const edit of file.edits) {
+        const key = editKey(edit);
+        if (!details.has(key) || (!background && details.get(key) === "retry")) {
+          if (!pending.has(key)) pending.set(key, { edit, background });
+        }
+        if (pending.size === 3) break;
+      }
     }
-    if (pending.size === 3) break;
   }
+  if (pending.size > active.size) setActive(pending);
   return (
-    <div className="min-h-0 flex-1 overflow-auto px-3 py-2 text-xs">
+    <div ref={panel} className="min-h-0 flex-1 overflow-auto px-3 py-2 text-xs">
       <div className="flex items-center justify-between gap-2 text-muted-foreground">
         <span role="status">
           {isPending
@@ -113,8 +157,15 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
           disabled={isPending || !cwd}
         >{gt`Refresh`}</Button>
       </div>
-      {Array.from(pending, ([key, edit]) => (
-        <DetailLoader key={key} edit={edit} threadRef={threadRef} loaded={loaded} />
+      {Array.from(pending, ([key, { edit, background }]) => (
+        <DetailLoader
+          key={key}
+          edit={edit}
+          background={background}
+          retry={details.get(key) === "retry"}
+          threadRef={threadRef}
+          loaded={loaded}
+        />
       ))}
       {[false, true].map((outside) => {
         const files = visible.filter((file) => file.outside === outside);
@@ -148,7 +199,31 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
   );
 }
 
-type Detail = ReturnType<typeof indexDetail> | null;
+type Detail = ReturnType<typeof sessionDetail> | "retry" | null;
+
+function sessionDetail(
+  item: Parameters<typeof toolCallDiff>[0],
+  cwd: string,
+  messages: ReturnType<typeof useMessages>,
+) {
+  const missing =
+    item.status === "completed" &&
+    !item.diffStr?.trim() &&
+    item.oldStr === undefined &&
+    item.newStr === undefined;
+  let preview: ReturnType<typeof indexDetail> | undefined;
+  return {
+    missingFor: (target: string) =>
+      missing &&
+      (item.changes?.length
+        ? item.changes.some((change) => sessionPathKey(change.path, cwd) === target)
+        : sessionPathKey(item.fileName, cwd) === target),
+    preview(expanded: boolean) {
+      if (expanded && !missing && !preview) preview = indexDetail(item, cwd, messages);
+      return preview;
+    },
+  };
+}
 
 function indexDetail(
   item: Parameters<typeof toolCallDiff>[0],
@@ -210,15 +285,21 @@ function editKey(edit: SessionEdit) {
 
 function DetailLoader({
   edit,
+  background,
+  retry,
   threadRef,
   loaded,
 }: {
   edit: SessionEdit;
+  background: boolean;
+  retry: boolean;
   threadRef: ScopedThreadRef;
   loaded: (key: string, detail: Detail) => void;
 }) {
   const messages = useMessages();
-  const { data, error, isPending } = useTurnItemDetail({
+  const refreshStarted = useRef(false);
+  const [retried, setRetried] = useState(false);
+  const { data, error, isPending, refresh } = useTurnItemDetail({
     environmentId: threadRef.environmentId,
     threadId: edit.threadId,
     itemId: edit.itemId,
@@ -227,13 +308,24 @@ function DetailLoader({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Release a query slot once the remote item settles and retain its result across folds.
   useEffect(() => {
     if (isPending || (!data && !error)) return;
+    if (retry && (error || data?.item?.type !== "file_change") && !retried) {
+      // StrictMode replays this render's cached error. Only a later render can settle the retry.
+      if (!refreshStarted.current) {
+        refreshStarted.current = true;
+        refresh();
+        setRetried(true);
+      }
+      return;
+    }
     loaded(
       editKey(edit),
       !error && data?.item?.type === "file_change"
-        ? indexDetail(data.item, edit.sessionCwd, messages)
-        : null,
+        ? sessionDetail(data.item, edit.sessionCwd, messages)
+        : background
+          ? "retry"
+          : null,
     );
-  }, [data, error, isPending, edit, loaded, messages]);
+  }, [data, error, isPending, edit, loaded, messages, background, retry, retried, refresh]);
   return null;
 }
 
@@ -261,7 +353,9 @@ function SessionFile({
   const target = sessionPathKey(file.path, cwd ?? "");
   const rows = file.edits.map((edit) => {
     const key = editKey(edit);
-    const preview = details.get(key);
+    const detail = details.get(key);
+    const pending = detail === undefined || detail === "retry";
+    const preview = pending ? undefined : detail?.preview(expanded);
     const files = preview?.filesFor(target, ignoreWhitespace) ?? [];
     const stat =
       files.some((value) => value.hunks.length > 0) && !preview?.truncated
@@ -274,7 +368,9 @@ function SessionFile({
       raw: preview?.isRaw(target, ignoreWhitespace),
       content: preview?.contentFor(target) ?? [],
       stat,
-      pending: preview === undefined,
+      pending,
+      failed: detail === null,
+      missing: !pending && detail?.missingFor(target),
       truncated: preview?.truncated,
     };
   });
@@ -290,14 +386,33 @@ function SessionFile({
     for (const row of entries) {
       if (!row.stat)
         return expanded && entries.some((entry) => !entry.stat && entry.pending) ? (
-          <span className="ms-auto text-muted-foreground">…</span>
+          <span className="text-muted-foreground">…</span>
         ) : null;
       additions += row.stat.additions;
       deletions += row.stat.deletions;
     }
     return entries.length ? (
-      <DiffStatLabel className="ms-auto shrink-0" additions={additions} deletions={deletions} />
+      <DiffStatLabel className="shrink-0" additions={additions} deletions={deletions} />
     ) : null;
+  };
+  const summary = (entries: typeof rows) => {
+    const missing = entries.some((entry) => entry.missing);
+    const mixed = entries.some((entry) => !entry.pending && !entry.failed && !entry.missing);
+    const label = !missing
+      ? null
+      : mixed
+        ? gt`Some edits have no diff`
+        : entries.every((entry) => entry.missing)
+          ? gt`No diff recorded`
+          : null;
+    const totals = stats(entries);
+    if (!label && !totals) return null;
+    return (
+      <span className="ms-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+        {label && <span className="text-end wrap-anywhere text-muted-foreground">{label}</span>}
+        {totals}
+      </span>
+    );
   };
   const rowClass =
     "flex w-full items-center gap-2 rounded px-2 py-2 text-left hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring";
@@ -312,6 +427,7 @@ function SessionFile({
       <button
         type="button"
         aria-expanded={expanded}
+        data-session-path={file.path}
         className={rowClass}
         onClick={() => {
           setCollapsed(new Set());
@@ -323,7 +439,7 @@ function SessionFile({
         <span className="min-w-0 font-mono break-all" dir="ltr">
           {file.path}
         </span>
-        {stats(rows)}
+        {summary(rows)}
       </button>
       {expanded &&
         Array.from(groups, ([id, entries]) => {
@@ -350,10 +466,10 @@ function SessionFile({
                 <time dateTime={last.revision}>
                   {formatShortTimestamp(last.revision, timestampFormat)}
                 </time>
-                {stats(entries)}
+                {summary(entries)}
               </button>
               {open &&
-                entries.map(({ key, files, content, truncated, pending, raw }) => (
+                entries.map(({ key, files, content, truncated, pending, raw, failed, missing }) => (
                   <div key={key} className="overflow-auto">
                     {truncated && (
                       <p role="status">{gt`This preview exceeds the size limit. Changes shown are incomplete.`}</p>
@@ -392,9 +508,11 @@ function SessionFile({
                       <p role="status" className="px-3 py-2 text-muted-foreground">
                         {pending
                           ? gt`Loading diff…`
-                          : raw
-                            ? gt`Couldn't load this diff.`
-                            : gt`No patch available for this selection.`}
+                          : missing
+                            ? gt`This file change was recorded without a diff.`
+                            : raw || failed
+                              ? gt`Couldn't load this diff.`
+                              : gt`No patch available for this selection.`}
                       </p>
                     )}
                   </div>
