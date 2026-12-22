@@ -172,6 +172,12 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addDiffSurface();
   };
   const openChangesFromThreadPanelStable = useStableCallback(openChangesFromThreadPanel);
+  const openSessionEditsFromThreadPanel = useStableCallback(() => {
+    if (!activeThreadRef || !diffAvailable) return;
+    useDiffPanelStore.getState().selectSession(activeThreadRef);
+    useRightPanelStore.getState().open(activeThreadRef, "diff");
+    onDiffPanelOpen?.();
+  });
   const addFilesSurface = () => {
     if (!activeThreadRef || !activeProject) return;
     useRightPanelStore.getState().open(activeThreadRef, "files");
@@ -377,6 +383,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     onOpenToolDiffStable,
     onToggleDiffStable,
     openChangesFromThreadPanelStable,
+    openSessionEditsFromThreadPanel,
     openFileSurfaceStable,
     toggleRightPanelMaximizedStable,
     toggleRightPanelStable,

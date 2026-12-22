@@ -1,4 +1,10 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import {
+  reconcileSessionEdits,
+  sessionEditCountAtom,
+} from "@t3tools/client-runtime/state/orchestration";
+import { useEffect, useRef } from "react";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { useGT } from "gt-react";
 
@@ -8,16 +14,27 @@ import { useEnvironmentQuery } from "../state/query";
 import { formatShortTimestamp } from "../timestampFormat";
 import { Button } from "./ui/button";
 
-export function SessionEdits({
-  threadRef,
-  cwd,
-  timestampFormat,
-}: {
+type SessionEditsProps = {
   threadRef: ScopedThreadRef;
   cwd: string | undefined;
   timestampFormat: TimestampFormat;
-}) {
+};
+
+export function SessionEdits(props: SessionEditsProps) {
+  return (
+    <SessionEditsSnapshot
+      key={JSON.stringify([props.threadRef.environmentId, props.threadRef.threadId, props.cwd])}
+      {...props}
+    />
+  );
+}
+
+function SessionEditsSnapshot({ threadRef, cwd, timestampFormat }: SessionEditsProps) {
   const gt = useGT();
+  const atom = sessionEditCountAtom(threadRef, cwd);
+  const snapshot = useAtomValue(atom);
+  const baseline = useRef(snapshot);
+  const setCount = useAtomSet(atom);
   const { data, error, isPending, refresh } = useEnvironmentQuery(
     cwd
       ? orchestrationEnvironment.sessionEdits({
@@ -26,6 +43,12 @@ export function SessionEdits({
         })
       : null,
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Publish only the visible diff's summary to independent sidebar readers.
+  useEffect(() => {
+    if (!cwd || isPending || (!data && !error)) return;
+    const start = baseline.current;
+    setCount((current) => reconcileSessionEdits(current, start, cwd, error ? null : data));
+  }, [data, error, isPending, setCount, cwd]);
   return (
     <div className="min-h-0 flex-1 overflow-auto px-3 py-2 text-xs">
       <div className="flex items-center justify-between gap-2 text-muted-foreground">
@@ -43,7 +66,10 @@ export function SessionEdits({
         <Button
           variant="ghost"
           size="xs"
-          onClick={refresh}
+          onClick={() => {
+            baseline.current = snapshot;
+            refresh();
+          }}
           disabled={isPending || !cwd}
         >{gt`Refresh`}</Button>
       </div>

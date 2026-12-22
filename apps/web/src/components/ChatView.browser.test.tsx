@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
@@ -49,6 +50,9 @@ import {
   saveVoiceRecording,
 } from "~/lib/voiceRecordingStore";
 import { isRightPanelOpen, useRightPanelStore } from "~/rightPanelStore";
+import { useDiffPanelStore } from "~/diffPanelStore";
+import { orchestrationEnvironment } from "~/state/orchestration";
+import { vcsEnvironment } from "~/state/vcs";
 import {
   addPreparingComposerImages,
   removePreparingComposerImages,
@@ -1054,20 +1058,23 @@ it("pastes oversized local files as path chips in full access and keeps the limi
 it("opening and reopening Diff outside Git keeps the chat on screen", async () => {
   const thread = threadWithHistory("thread-panel", 1);
   using _environment = installFakeEnvironment([thread]);
-  using _status = answerRpc(WS_METHODS.subscribeVcsStatus, () =>
-    Stream.make({
-      _tag: "snapshot",
-      local: {
-        isRepo: false,
-        hasPrimaryRemote: false,
-        isDefaultRef: false,
-        refName: null,
-        hasWorkingTreeChanges: false,
-        workingTree: { files: [], insertions: 0, deletions: 0 },
-      },
-      remote: null,
-    }).pipe(Stream.concat(Stream.never)),
+  // Other tests can leave this checkout's status stream alive past the RPC override.
+  const status = Atom.make(
+    AsyncResult.success({
+      isRepo: false,
+      hasPrimaryRemote: false,
+      isDefaultRef: false,
+      refName: null,
+      hasWorkingTreeChanges: false,
+      workingTree: { files: [], insertions: 0, deletions: 0 },
+      hasUpstream: false,
+      aheadCount: 0,
+      behindCount: 0,
+      aheadOfDefaultCount: 0,
+      pr: null,
+    }),
   );
+  using _status = vi.spyOn(vcsEnvironment, "status").mockReturnValue(status);
   await page.viewport(1400, 900);
   await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
   await expect.element(page.getByTestId("composer-editor")).toBeVisible();
@@ -1087,6 +1094,66 @@ it("opening and reopening Diff outside Git keeps the chat on screen", async () =
   await vi.waitFor(() => expect(isRightPanelOpen(ref)).toBe(true));
   await expect.element(session).toBeVisible();
   await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+});
+
+it("opens Session edits from thread details with the grouped file count", async () => {
+  const thread = threadWithHistory("thread-session-row", 1);
+  const base = thread.items[0];
+  if (base?.type !== "user_message") throw new Error("Missing user turn");
+  const edits = ["a.ts", "./a.ts"].map((fileName, index) => ({
+    ...base,
+    id: TurnItemId.make(`edit-${index}`),
+    ordinal: index + 2,
+    type: "file_change" as const,
+    status: "completed" as const,
+    fileName,
+  }));
+  using _environment = installFakeEnvironment([{ ...thread, items: [...thread.items, ...edits] }]);
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const files = [
+    { path: "a.ts", outside: false, edits: [] },
+    { path: "/other/b.ts", outside: true, edits: [] },
+  ];
+  const history = Atom.make(() =>
+    AsyncResult.success({ files: [...files], partial: false, unavailable: false }),
+  );
+  using query = vi.spyOn(orchestrationEnvironment, "sessionEdits").mockReturnValue(history);
+  await page.viewport(1600, 900);
+  useRightPanelStore.getState().setThreadPanelOpen(ref, "inline", false);
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  expect(query).not.toHaveBeenCalled();
+  await page.getByRole("button", { name: "Toggle thread details panel" }).click();
+  const row = page.getByRole("button", { name: /^Session edits/ });
+  await expect.element(row).toBeVisible();
+  await row.hover();
+  await expect.element(row).toHaveTextContent("Session edits 1 file");
+  expect(query).not.toHaveBeenCalled();
+  await row.click();
+  expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+    kind: "session",
+  });
+  await expect
+    .element(page.getByRole("button", { name: "Diff scope: Session edits" }))
+    .toBeVisible();
+  await expect.element(page.getByText("/other/b.ts")).toBeVisible();
+  expect(query).toHaveBeenCalled();
+  files.pop();
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.element(page.getByText("/other/b.ts")).not.toBeInTheDocument();
+  await userEvent.keyboard("{ControlOrMeta>}d{/ControlOrMeta}");
+  await vi.waitFor(() => expect(isRightPanelOpen(ref)).toBe(false));
+  const toggle = page.getByRole("button", { name: "Toggle thread details panel" });
+  if (toggle.element().getAttribute("aria-pressed") !== "true") await toggle.click();
+  await expect.element(row, { timeout: 2500 }).toBeVisible();
+  expect(row.element().textContent).toBe("Session edits 1 file");
+  query.mockClear();
+  await toggle.click();
+  await expect.element(row).not.toBeInTheDocument();
+  await toggle.click();
+  await expect.element(row).toBeVisible();
+  await expect.element(row).toHaveTextContent("Session edits 1 file");
+  expect(query).not.toHaveBeenCalled();
 });
 
 it("leaves a deleted thread's link when the environment has no other threads", async () => {

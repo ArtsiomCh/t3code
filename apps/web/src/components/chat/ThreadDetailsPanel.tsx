@@ -16,7 +16,7 @@ import { type EnvMode, type EnvironmentOption } from "../BranchToolbar.logic";
 import { BranchToolbar } from "../BranchToolbar";
 import GitActionsControl from "../GitActionsControl";
 import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
-import { T } from "gt-react";
+import { T, part, plural, useGT } from "gt-react";
 import { useState, type ComponentProps, type ReactNode } from "react";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { OpenInPicker } from "./OpenInPicker";
@@ -51,7 +51,8 @@ import { ThreadDetailsThreadIssueRows } from "./ThreadDetailsIssueRows";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { cn } from "../../lib/utils";
-import { SlidersHorizontalIcon } from "lucide-react";
+import { ChevronRightIcon, FilePenLineIcon, SlidersHorizontalIcon } from "lucide-react";
+import { sessionEditCountAtom } from "@t3tools/client-runtime/state/orchestration";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -98,6 +99,7 @@ interface ThreadDetailsPanelProps extends Pick<
   onCheckoutPullRequestRequest?: (reference: string) => void;
   onComposerFocusRequest: () => void;
   onOpenChanges?: () => void;
+  onOpenSessionEdits: () => void;
   onRunProjectScript: (script: ProjectScript) => void;
   onAddProjectScript: ComponentProps<typeof ProjectScriptsControl>["onAddScript"];
   onUpdateProjectScript: ComponentProps<typeof ProjectScriptsControl>["onUpdateScript"];
@@ -112,6 +114,47 @@ const scratchWorkspaceRootAtomFamily = Atom.family((environmentId: EnvironmentId
     return config == null ? undefined : (config.scratchWorkspaceRoot ?? null);
   }).pipe(Atom.withLabel(`web-scratch-workspace-root:${environmentId}`)),
 );
+
+function SessionEditsRow({
+  environmentId,
+  threadId,
+  cwd,
+  onOpenSessionEdits,
+}: Pick<ThreadDetailsPanelProps, "environmentId" | "threadId" | "onOpenSessionEdits"> & {
+  cwd: string | undefined;
+}) {
+  const gt = useGT();
+  const ref = { environmentId, threadId };
+  const snapshot = useAtomValue(sessionEditCountAtom(ref, cwd));
+  const count = snapshot.paths.size;
+  return (
+    <ThreadDetailsControl
+      part="row"
+      type="button"
+      variant="ghost"
+      size="sm"
+      onClick={onOpenSessionEdits}
+    >
+      <FilePenLineIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+      <span className="truncate">{gt`Session edits`}</span>{" "}
+      <span className="ms-auto shrink-0 font-normal text-muted-foreground tabular-nums">
+        {snapshot.partial && count === 0 ? (
+          <ChevronRightIcon aria-hidden className="size-3.5 rtl:rotate-180" />
+        ) : snapshot.partial ? (
+          gt`${{ count }}+ files`
+        ) : (
+          gt`${plural(
+            { count },
+            {
+              one: part`${{ count }} file`,
+              other: part`${{ count }} files`,
+            },
+          )}`
+        )}
+      </span>
+    </ThreadDetailsControl>
+  );
+}
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
@@ -229,6 +272,15 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           // Workspace modes follow the composer's rule, not this folder's own status.
           showGitControls: props.offersWorkspaceModes,
         } satisfies ComponentProps<typeof BranchToolbar>;
+        const sessionEdits =
+          visible.changes && props.isServerThread && !props.draftId ? (
+            <SessionEditsRow
+              environmentId={props.environmentId}
+              threadId={props.threadId}
+              cwd={props.worktreePath ?? project?.workspaceRoot}
+              onOpenSessionEdits={props.onOpenSessionEdits}
+            />
+          ) : null;
         const blocks: Record<ThreadDetailsBlockId, ReactNode> = {
           environment: show.environment ? (
             <BranchToolbar
@@ -292,18 +344,23 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             ) : null,
           git:
             show.git && props.gitCwd ? (
-              <GitActionsControl
-                compact={density !== "full"}
-                showActions={visible.gitActions}
-                showChanges={visible.changes}
-                gitCwd={props.gitCwd}
-                name={props.activeProjectName ?? ""}
-                workspaceMutationId={props.workspaceMutationId}
-                activeThreadRef={activeThreadRef}
-                {...(props.draftId ? { draftId: props.draftId } : {})}
-                {...(props.onOpenChanges ? { onOpenChanges: props.onOpenChanges } : {})}
-              />
-            ) : null,
+              <>
+                <GitActionsControl
+                  compact={density !== "full"}
+                  showActions={visible.gitActions}
+                  showChanges={visible.changes}
+                  gitCwd={props.gitCwd}
+                  name={props.activeProjectName ?? ""}
+                  workspaceMutationId={props.workspaceMutationId}
+                  activeThreadRef={activeThreadRef}
+                  {...(props.draftId ? { draftId: props.draftId } : {})}
+                  {...(props.onOpenChanges ? { onOpenChanges: props.onOpenChanges } : {})}
+                />
+                {sessionEdits}
+              </>
+            ) : (
+              sessionEdits
+            ),
           repositories: show.repositories ? (
             <ThreadRepositorySections
               environmentId={props.environmentId}

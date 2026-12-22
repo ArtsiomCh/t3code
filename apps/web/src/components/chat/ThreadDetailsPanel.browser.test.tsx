@@ -329,6 +329,7 @@ function Panel({
         }}
       >
         <ThreadDetailsPanel
+          onOpenSessionEdits={() => {}}
           anchor={fixture.anchor}
           handle={fixture.handle}
           environmentId={threadRef.environmentId}

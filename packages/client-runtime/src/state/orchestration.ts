@@ -3,6 +3,7 @@ import { translatableMessage } from "../errors/translatable.ts";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId,
+  type ScopedThreadRef,
   type ThreadId,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationGetTurnDiffResult,
@@ -48,7 +49,18 @@ import {
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
-import { loadSessionEdits } from "./sessionEdits.ts";
+import { loadSessionEdits, emptySessionEditCount } from "./sessionEdits.ts";
+export { observeSessionEdits, reconcileSessionEdits } from "./sessionEdits.ts";
+
+const sessionEditCounts = Atom.family((key: string) =>
+  Atom.make(emptySessionEditCount).pipe(
+    Atom.setIdleTTL(5 * 60_000),
+    Atom.withLabel(`session-edit-count:${key}`),
+  ),
+);
+
+export const sessionEditCountAtom = (ref: ScopedThreadRef, cwd: string | undefined) =>
+  sessionEditCounts(JSON.stringify([ref.environmentId, ref.threadId, cwd]));
 
 const loadThreadLinkMetadata = Effect.fn("orchestration.loadThreadLinkMetadata")(function* (
   session: RpcSession,
@@ -182,11 +194,13 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     }),
     sessionEdits: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:session-edits",
-      staleTimeMs: 30_000,
-      idleTtlMs: 60_000,
+      staleTimeMs: 0,
+      idleTtlMs: 0,
       execute: Effect.fn("orchestration.sessionEdits")(function* (input: {
         readonly threadId: ThreadId;
         readonly cwd: string;
+        readonly boundedChild?: boolean;
+        readonly completion?: string;
       }) {
         const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
         const prepared = yield* SubscriptionRef.get(supervisor.prepared);
@@ -198,6 +212,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
         }
         const session = yield* SubscriptionRef.get(supervisor.session);
         const family = yield* Effect.gen(function* () {
+          if (input.boundedChild) return [];
           if (Option.isSome(session)) {
             const config = yield* session.value.initialConfig;
             if (!config.shellThreadFamilies) return [];
