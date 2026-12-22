@@ -48,6 +48,7 @@ import {
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
+import { loadSessionEdits } from "./sessionEdits.ts";
 
 const loadThreadLinkMetadata = Effect.fn("orchestration.loadThreadLinkMetadata")(function* (
   session: RpcSession,
@@ -178,6 +179,46 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       idleTtlMs: 0,
       refreshTrigger: refreshThreadLookup,
       execute: lookUpThreads,
+    }),
+    sessionEdits: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:orchestration:session-edits",
+      staleTimeMs: 30_000,
+      idleTtlMs: 60_000,
+      execute: Effect.fn("orchestration.sessionEdits")(function* (input: {
+        readonly threadId: ThreadId;
+        readonly cwd: string;
+      }) {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+        if (Option.isNone(prepared)) {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId: supervisor.target.environmentId,
+            ...translatableMessage(msg("The source environment is not connected.")),
+          });
+        }
+        const session = yield* SubscriptionRef.get(supervisor.session);
+        const family = yield* Effect.gen(function* () {
+          if (Option.isSome(session)) {
+            const config = yield* session.value.initialConfig;
+            if (!config.shellThreadFamilies) return [];
+          }
+          const result = yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadFamily, {
+            threadId: input.threadId,
+            compactShell: true,
+            compactIds: true,
+          });
+          return result.threads;
+        }).pipe(Effect.option);
+        return yield* loadSessionEdits({
+          ...input,
+          threads: Option.getOrNull(family),
+          prepared: prepared.value,
+          signer: yield* Effect.serviceOption(ManagedRelayDpopSigner.ManagedRelayDpopSigner),
+          remoteAuthorization: yield* Effect.serviceOption(
+            RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+          ),
+        });
+      }),
     }),
     threadTranscript: createEnvironmentCommand(runtime, {
       label: "environment-data:orchestration:thread-transcript",

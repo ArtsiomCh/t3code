@@ -41,6 +41,8 @@ const state = vi.hoisted(() => ({
     trackedFolders?: ReadonlyArray<unknown>;
   },
   toolCallItem: null as unknown,
+  session: null as ResultAtom<unknown> | null,
+  detailTarget: null as unknown,
   config: null as unknown as Atom.Atom<null>,
   status: null as unknown as ResultAtom<VcsStatusResult>,
   statusByCwd: new Map<string, ResultAtom<VcsStatusResult>>(),
@@ -57,6 +59,9 @@ const state = vi.hoisted(() => ({
 
 vi.mock("~/state/server", () => ({
   serverEnvironment: { configValueAtom: () => state.config },
+}));
+vi.mock("~/state/orchestration", () => ({
+  orchestrationEnvironment: { sessionEdits: () => state.session },
 }));
 vi.mock("~/state/review", () => ({
   reviewEnvironment: {
@@ -106,6 +111,7 @@ vi.mock("~/state/queries", () => ({
     return { data: state.checkpointDiff, error: null, isPending: false };
   },
   useTurnItemDetail: (target: unknown) => {
+    state.detailTarget = target;
     if (target !== null) state.turnItemDetailReads += 1;
     return {
       data: state.toolCallItem ? { item: state.toolCallItem } : null,
@@ -497,49 +503,103 @@ it("says a turn diff cut off at the server's size limit is incomplete", async ()
     .toBeVisible();
 });
 
-it("opens a tool call diff expanded and uses the path its agent recorded", async () => {
-  using context = setup("origin/orphan");
-  state.diffFilesCollapsed = true;
-  // A local thread in a project that is the repository's apps/web folder.
-  state.thread = { ...state.thread!, worktreePath: null };
-  state.project = { workspaceRoot: "/repo/apps/web", repositoryIdentity: { rootPath: "/repo" } };
-  const status = AsyncResult.getOrThrow(context.registry.get(state.status));
-  state.status = Atom.make(
-    AsyncResult.success({ ...status, workingTree: { ...status.workingTree, rootPath: "/repo" } }),
-  );
-  // Claude's Edit can record a path relative to the workspace, unlike the repository's diffs.
-  state.toolCallItem = {
-    type: "file_change",
-    fileName: "src/a.ts",
-    diffStr: "--- src/a.ts\n+++ src/a.ts\n@@ -1 +1 @@\n-before\n+after\n",
-  };
-  useDiffPanelStore.getState().selectToolCall(context.threadRef, {
-    threadId: context.threadRef.threadId,
-    itemId: TurnItemId.make("edit"),
-    revision: "1",
-  });
+it("falls back to session edits when a direct open resolves outside Git without changing the saved scope", async () => {
+  using context = setup("main");
+  const repo = AsyncResult.getOrThrow(context.registry.get(state.status));
+  const status = Atom.make<AsyncResult.AsyncResult<VcsStatusResult, Error>>(AsyncResult.initial());
+  state.status = status;
+  state.session = Atom.make(AsyncResult.success({ files: [] }));
   await using screen = await render(
     <RegistryContext.Provider value={context.registry}>
-      <div className="flex h-[600px] flex-col">
-        <DiffPanel
-          threadRef={context.threadRef}
-          composerDraftTarget={context.threadRef}
-          workspaceMutationId={null}
-          visible
-        />
-      </div>
+      <DiffPanel
+        threadRef={context.threadRef}
+        composerDraftTarget={context.threadRef}
+        workspaceMutationId={null}
+        visible
+      />
     </RegistryContext.Provider>,
   );
+  const changes = screen.getByRole("button", { name: "Diff scope: Changes" });
+  await expect.element(changes).toBeVisible();
+  context.registry.set(status, AsyncResult.success({ ...repo, isRepo: false }));
   await expect
-    .element(screen.getByRole("button", { name: "Collapse src/a.ts", exact: true }))
-    .toHaveAttribute("aria-expanded", "true");
-  await userEvent.click(screen.getByText("src/a.ts", { exact: true }));
-  await vi.waitFor(() =>
-    expect(
-      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef),
-    ).toMatchObject({ activeSurfaceId: "file:src/a.ts" }),
-  );
+    .element(screen.getByRole("button", { name: "Diff scope: Session edits" }))
+    .toBeVisible();
+  context.registry.set(status, AsyncResult.success(repo));
+  await expect.element(changes).toBeVisible();
 });
+
+it.each(["/repo/apps/web", "/child"])(
+  "opens an unopened child's session edit in %s",
+  async (sessionCwd) => {
+    using context = setup("origin/orphan");
+    state.diffFilesCollapsed = true;
+    // A local thread in a project that is the repository's apps/web folder.
+    state.thread = { ...state.thread!, worktreePath: null };
+    state.project = { workspaceRoot: "/repo/apps/web", repositoryIdentity: { rootPath: "/repo" } };
+    const status = AsyncResult.getOrThrow(context.registry.get(state.status));
+    state.status = Atom.make(
+      AsyncResult.success({ ...status, workingTree: { ...status.workingTree, rootPath: "/repo" } }),
+    );
+    // Claude's Edit can record a path relative to the workspace, unlike the repository's diffs.
+    state.toolCallItem = {
+      type: "file_change",
+      fileName: "src/a.ts",
+      diffStr: "--- src/a.ts\n+++ src/a.ts\n@@ -1 +1 @@\n-before\n+after\n",
+    };
+    const target = {
+      threadId: ThreadId.make("unopened-child"),
+      itemId: TurnItemId.make("older-edit"),
+      revision: "2026-06-20T00:00:00.000Z",
+    };
+    state.session = Atom.make(
+      AsyncResult.success({
+        files: [
+          {
+            path: "src/a.ts",
+            outside: false,
+            edits: [{ ...target, sessionCwd, agent: "Idle child" }],
+          },
+        ],
+      }),
+    );
+    useDiffPanelStore.getState().selectSession(context.threadRef);
+    await using screen = await render(
+      <RegistryContext.Provider value={context.registry}>
+        <div className="flex h-[600px] flex-col">
+          <DiffPanel
+            threadRef={context.threadRef}
+            composerDraftTarget={context.threadRef}
+            workspaceMutationId={null}
+            visible
+          />
+        </div>
+      </RegistryContext.Provider>,
+    );
+    expect(state.turnItemDetailReads).toBe(0);
+    await userEvent.click(screen.getByText("Idle child"));
+    await expect
+      .element(screen.getByRole("button", { name: "Collapse src/a.ts", exact: true }))
+      .toHaveAttribute("aria-expanded", "true");
+    expect(state.detailTarget).toMatchObject({
+      ...target,
+      environmentId: context.threadRef.environmentId,
+    });
+    await userEvent.click(screen.getByText("src/a.ts", { exact: true }));
+    if (sessionCwd === "/child") {
+      await vi.waitFor(() => expect(state.editorOpens).toEqual(["/child/src/a.ts"]));
+      expect(
+        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef),
+      ).not.toMatchObject({ activeSurfaceId: "file:src/a.ts" });
+      return;
+    }
+    await vi.waitFor(() =>
+      expect(
+        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef),
+      ).toMatchObject({ activeSurfaceId: "file:src/a.ts" }),
+    );
+  },
+);
 
 it("selects the first matching base ref on Enter after searching", async () => {
   using context = setup("origin/orphan");

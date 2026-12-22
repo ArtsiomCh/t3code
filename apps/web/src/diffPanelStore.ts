@@ -15,12 +15,14 @@ import { withNewFilesFolded } from "./lib/diffCollapse";
 import { resolveStorage } from "./lib/storage";
 
 export interface ToolCallDiffTarget {
+  readonly sessionCwd?: string;
   readonly threadId: ThreadId;
   readonly itemId: TurnItemId;
   readonly revision: string;
 }
 
 export type DiffPanelSelection =
+  | { kind: "session" }
   | ({ kind: "tool-call" } & ToolCallDiffTarget)
   | { kind: "branch"; baseRef: string | null }
   | { kind: "unstaged" }
@@ -54,6 +56,7 @@ interface DiffPanelStoreState {
   gitRepositoryPathByThreadKey: Record<string, string>;
   selectGitScope: (ref: ScopedThreadRef, scope: "branch" | "unstaged") => void;
   selectDefaultScope: (ref: ScopedThreadRef) => void;
+  selectSession: (ref: ScopedThreadRef) => void;
   setDefaultScope: (scope: DiffPanelDefaultScope) => void;
   selectBranchBaseRef: (ref: ScopedThreadRef, baseRef: string | null) => void;
   selectToolCall: (ref: ScopedThreadRef, target: ToolCallDiffTarget) => void;
@@ -121,6 +124,10 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
       gitRepositoryPathByThreadKey: {},
       selectGitScope: (ref, scope) => set((state) => withScope(state, ref, scope)),
       selectDefaultScope: (ref) => set((state) => withScope(state, ref, state.defaultScope)),
+      selectSession: (ref) =>
+        set((state) => ({
+          byThreadKey: { ...state.byThreadKey, [scopedThreadKey(ref)]: { kind: "session" } },
+        })),
       setDefaultScope: (defaultScope) => set({ defaultScope }),
       selectBranchBaseRef: (ref, baseRef) =>
         set((state) => {

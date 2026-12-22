@@ -48,7 +48,7 @@ import {
   readVoiceRecording,
   saveVoiceRecording,
 } from "~/lib/voiceRecordingStore";
-import { useRightPanelStore } from "~/rightPanelStore";
+import { isRightPanelOpen, useRightPanelStore } from "~/rightPanelStore";
 import {
   addPreparingComposerImages,
   removePreparingComposerImages,
@@ -1051,19 +1051,41 @@ it("pastes oversized local files as path chips in full access and keeps the limi
     .not.toBeInTheDocument();
 });
 
-it("opening the right panel keeps the chat on screen", async () => {
+it("opening and reopening Diff outside Git keeps the chat on screen", async () => {
   const thread = threadWithHistory("thread-panel", 1);
   using _environment = installFakeEnvironment([thread]);
+  using _status = answerRpc(WS_METHODS.subscribeVcsStatus, () =>
+    Stream.make({
+      _tag: "snapshot",
+      local: {
+        isRepo: false,
+        hasPrimaryRemote: false,
+        isDefaultRef: false,
+        refName: null,
+        hasWorkingTreeChanges: false,
+        workingTree: { files: [], insertions: 0, deletions: 0 },
+      },
+      remote: null,
+    }).pipe(Stream.concat(Stream.never)),
+  );
   await page.viewport(1400, 900);
   await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
   await expect.element(page.getByTestId("composer-editor")).toBeVisible();
 
-  act(() => useRightPanelStore.getState().open(scopeThreadRef(ENVIRONMENT_ID, thread.id), "diff"));
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  act(() => useRightPanelStore.getState().open(ref, "diff"));
 
   // The chat once rendered forever here, and the app's error screen replaced both.
   await vi.waitFor(() =>
     expect(document.querySelector("[data-active-tab='true']")).toHaveTextContent("Diff"),
   );
+  const session = page.getByRole("button", { name: "Diff scope: Session edits" });
+  await expect.element(session).toBeVisible();
+  await userEvent.keyboard("{ControlOrMeta>}d{/ControlOrMeta}");
+  await vi.waitFor(() => expect(isRightPanelOpen(ref)).toBe(false));
+  await userEvent.keyboard("{ControlOrMeta>}d{/ControlOrMeta}");
+  await vi.waitFor(() => expect(isRightPanelOpen(ref)).toBe(true));
+  await expect.element(session).toBeVisible();
   await expect.element(page.getByTestId("composer-editor")).toBeVisible();
 });
 

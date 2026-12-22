@@ -26,6 +26,7 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
   readonly view?: "work" | undefined;
   readonly detach?: boolean | undefined;
   readonly deferTurns?: boolean | undefined;
+  readonly deferWork?: boolean;
   readonly signer: Option.Option<ManagedRelay.ManagedRelayDpopSigner["Service"]>;
   readonly remoteAuthorization?: Option.Option<RemoteEnvironmentAuthorization["Service"]>;
   readonly timeoutMs?: number;
@@ -37,7 +38,7 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
       dedupeBodies: "1",
       compactIds: "1",
       compactItemBodies: "1",
-      ...(input.view === undefined
+      ...(input.view === undefined && input.deferWork !== false
         ? { deferWork: "1", ...(input.deferTurns === false ? {} : { deferTurns: "1" }) }
         : {}),
       ...(input.detach === true ? { detach: "1" } : {}),

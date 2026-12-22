@@ -27,6 +27,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
     RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]
   >;
   readonly deferTurns?: boolean;
+  readonly deferWork?: boolean;
   readonly historyGap?: boolean;
   readonly timeoutMs?: number;
 }) {
@@ -38,8 +39,12 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
       compactIds: "1",
       compactItemBodies: "1",
       pruneOffWindowMessages: "1",
-      deferWork: "1",
-      ...(input.deferTurns === false ? {} : { deferTurns: "1" }),
+      ...(input.deferWork === false
+        ? {}
+        : {
+            deferWork: "1",
+            ...(input.deferTurns === false ? {} : { deferTurns: "1" }),
+          }),
       ...(input.historyGap === true ? { historyGap: "1" } : {}),
     },
   };

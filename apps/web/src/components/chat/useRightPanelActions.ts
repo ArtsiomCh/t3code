@@ -59,7 +59,7 @@ interface RightPanelActionsInput {
   readonly isServerThread: boolean;
   /** A side chat pane; the main view already answers preview bus actions. */
   readonly embedded: boolean;
-  /** The thread has a diff to show: a Git folder, or turns that changed tracked repositories. */
+  /** Server threads have session edits even outside a Git checkout. */
   readonly diffAvailable: boolean;
   readonly browserAvailable: boolean;
   readonly canOperatePreview: boolean;
@@ -123,7 +123,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     if (!activeThreadRef) return false;
     const { byThreadKey, open, close } = useRightPanelStore.getState();
     const { surfaces } = selectThreadRightPanelState(byThreadKey, activeThreadRef);
-    // Without a Git diff, only a retained tool-call diff still has something to show.
     const retainsToolCallDiff =
       surfaces.some((surface) => surface.kind === "diff") &&
       useDiffPanelStore.getState().byThreadKey[scopedThreadKey(activeThreadRef)]?.kind ===
