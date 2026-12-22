@@ -7,6 +7,44 @@ import { getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
 
 type FileChange = Extract<OrchestrationV2TurnItem, { type: "file_change" }>;
 
+// Pierre keeps a/ and b/ on bare unified patches and reports /dev/null pairs as changes.
+export function bareNullHeaderPaths(
+  patch: string | undefined,
+  matches: (path: string, operation: "add" | "delete") => boolean,
+) {
+  const paths = new Map<string, string | null>();
+  if (patch?.startsWith("--- ")) {
+    let literal = true;
+    let prefixed = true;
+    for (const [, before, after] of patch.matchAll(/^--- ([^\r\n]+)\r?\n\+\+\+ ([^\r\n]+)/gm)) {
+      const added = before === "/dev/null";
+      if (!added && after !== "/dev/null") continue;
+      const name = added ? after! : before!;
+      const operation = added ? "add" : "delete";
+      const direct = matches(name, operation);
+      const stripped = name.startsWith(added ? "b/" : "a/") && matches(name.slice(2), operation);
+      literal &&= direct;
+      prefixed &&= stripped;
+      paths.set(name, direct && stripped ? null : stripped ? name.slice(2) : name);
+    }
+    // A sibling such as b/b/foo distinguishes b/foo from a literal path under b/.
+    if (literal !== prefixed) {
+      for (const name of paths.keys()) paths.set(name, prefixed ? name.slice(2) : name);
+    }
+  }
+  return paths;
+}
+
+export function barePairedPath(
+  patch: string | undefined,
+  name: string,
+  prevName: string | undefined,
+) {
+  return patch?.startsWith("--- ") && name.startsWith("b/") && prevName === "a/" + name.slice(2)
+    ? name.slice(2)
+    : undefined;
+}
+
 function toolCallPatch(
   item: Pick<FileChange, "diffStr" | "fileName" | "changes" | "operation">,
   m: M,
@@ -44,22 +82,37 @@ function toolCallPatch(
   if (patch.startsWith("diff --git ") || patch.startsWith("--- ")) {
     if (!rawFileOperation) return patch;
     const parsed = getRenderablePatch(patch, "tool-call-format", undefined, m);
+    const matches = (recorded: string, candidate: string) =>
+      recorded === candidate ||
+      (/^(?:[A-Za-z]:)?\//.test(recorded) && recorded.endsWith("/" + candidate));
+    const nullHeaders = bareNullHeaderPaths(
+      patch,
+      (path, operation) =>
+        item.changes?.some(
+          (recorded) =>
+            recorded.operation === operation && matches(recorded.path.replaceAll("\\", "/"), path),
+        ) ?? false,
+    );
     if (
       parsed?.kind === "files" &&
+      parsed.files.length <= (item.changes?.length ?? 0) &&
       parsed.files.every((file) => {
-        const path = resolveFileDiffPath(file).replaceAll("\\", "/");
+        const name = resolveFileDiffPath(file);
+        const path = name.replaceAll("\\", "/");
+        const paired = barePairedPath(patch, name, file.prevName);
         // A multi-file patch gives an empty added or deleted file a header and no hunk.
         return (
           (file.hunks.length > 0 || (item.changes?.length ?? 0) > 1) &&
           item.changes?.some((recorded) => {
             const recordedPath = recorded.path.replaceAll("\\", "/");
+            const resolved = !file.prevName ? nullHeaders.get(name) : undefined;
             return (
               (recorded.operation === "add"
                 ? file.deletionLines.length === 0
                 : recorded.operation === "delete"
                   ? file.additionLines.length === 0
                   : true) &&
-              (recordedPath === path || recordedPath.endsWith(`/${path}`))
+              (matches(recordedPath, resolved ?? path) || (paired && matches(recordedPath, paired)))
             );
           })
         );

@@ -43,7 +43,7 @@ const state = vi.hoisted(() => ({
   toolCallItem: null as unknown,
   session: null as ResultAtom<unknown> | null,
   detailTarget: null as unknown,
-  config: null as unknown as Atom.Atom<null>,
+  config: null as unknown as Atom.Atom<{ scratchWorkspaceRoot: string | null }>,
   status: null as unknown as ResultAtom<VcsStatusResult>,
   statusByCwd: new Map<string, ResultAtom<VcsStatusResult>>(),
   taskFolder: null as ResultAtom<unknown> | null,
@@ -254,7 +254,7 @@ function setup(failedBaseRef: string | null) {
   state.previews.set(null, Atom.make(AsyncResult.success(preview())));
   state.previews.set("main", Atom.make(AsyncResult.success(preview())));
   state.previews.set(failedBaseRef, Atom.make(AsyncResult.fail(new Error(errorMessage))));
-  state.config = Atom.make(null);
+  state.config = Atom.make({ scratchWorkspaceRoot: null });
   state.status = Atom.make(
     AsyncResult.success({
       isRepo: true,
@@ -529,6 +529,125 @@ it("falls back to session edits when a direct open resolves outside Git without 
   await expect.element(changes).toBeVisible();
 });
 
+it.each([
+  ["foo.ts", "--- /dev/null\n+++ b/foo.ts\n@@ -0,0 +1 @@\n+created\n", "created", "add"],
+  ["foo.ts", "--- a/foo.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n", "removed", "delete"],
+  ["b/foo.ts", "--- /dev/null\n+++ b/b/foo.ts\n@@ -0,0 +1 @@\n+nested\n", "nested", undefined],
+  ["foo.ts", "unsupported patch", "Couldn't load this diff.", undefined],
+  [
+    "foo.ts",
+    "--- /dev/null\n+++ b/foo.ts\n@@ -0,0 +1 @@\n+created\n--- /dev/null\n+++ b/b/foo.ts\n@@ -0,0 +1,2 @@\n+nested\n+second\n",
+    "created",
+    "add",
+    "b/foo.ts",
+  ],
+  [
+    "foo.ts",
+    "--- a/foo.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n--- a/a/foo.ts\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-nested\n-second\n",
+    "removed",
+    "delete",
+    "a/foo.ts",
+  ],
+  [
+    "foo.ts",
+    "--- a/b/foo.ts\n+++ b/b/foo.ts\n@@ -1 +1 @@\n-old\n+nested\n--- /dev/null\n+++ b/foo.ts\n@@ -0,0 +1 @@\n+created\n",
+    "created",
+    "add",
+    "b/foo.ts",
+    "modify",
+  ],
+  [
+    "foo.ts",
+    "--- a/a/foo.ts\n+++ b/a/foo.ts\n@@ -1 +1 @@\n-old\n+nested\n--- a/foo.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n",
+    "removed",
+    "delete",
+    "a/foo.ts",
+    "modify",
+  ],
+  [
+    "foo.ts",
+    "--- /dev/null\n+++ b/foo.ts\n@@ -0,0 +1 @@\n+created\n--- a/b/foo.ts\n+++ b/b/foo.ts\n@@ -1 +1 @@\n-old\n+nested\n",
+    "created",
+    "add",
+    "b/foo.ts",
+    "modify",
+    true,
+  ],
+  [
+    "foo.ts",
+    "--- a/foo.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n--- a/a/foo.ts\n+++ b/a/foo.ts\n@@ -1 +1 @@\n-old\n+nested\n",
+    "removed",
+    "delete",
+    "a/foo.ts",
+    "modify",
+    true,
+  ],
+] as const)(
+  "renders a recorded edit for %s (%s)",
+  async (...[path, diffStr, expected, operation, sibling, siblingOperation, primaryFirst]) => {
+    using context = setup("origin/orphan");
+    const changes = [
+      { path, operation },
+      ...(sibling ? [{ path: sibling, operation: siblingOperation ?? operation }] : []),
+    ];
+    if (siblingOperation && !primaryFirst) changes.reverse();
+    state.toolCallItem = {
+      type: "file_change",
+      fileName: path,
+      diffStr,
+      ...(operation && { changes }),
+    };
+    const edit = {
+      sessionCwd: cwd,
+      threadId: context.threadRef.threadId,
+      itemId: TurnItemId.make("edit"),
+      revision: "2026-06-20T00:00:00.000Z",
+    };
+    state.session = Atom.make(
+      AsyncResult.success({
+        files: [path, ...(sibling ? [sibling] : [])].map((path) => ({
+          path,
+          outside: false,
+          edits: [edit],
+        })),
+      }),
+    );
+    useDiffPanelStore.getState().selectSession(context.threadRef);
+    await using screen = await render(
+      <RegistryContext.Provider value={context.registry}>
+        <DiffPanel
+          threadRef={context.threadRef}
+          composerDraftTarget={context.threadRef}
+          workspaceMutationId={null}
+          visible
+        />
+      </RegistryContext.Provider>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: path, exact: true }));
+    await expect.element(screen.getByText(expected, { exact: true })).toBeVisible();
+    if (operation) {
+      const file = screen.getByRole("button", { name: new RegExp("^" + path) });
+      await expect
+        .element(file.getByRole("group"))
+        .toHaveTextContent(operation === "add" ? "+1-0" : "+0-1");
+      await expect.element(screen.getByText(/\/dev\/null/)).not.toBeInTheDocument();
+      if (sibling) {
+        await expect.element(screen.getByText("nested", { exact: true })).not.toBeInTheDocument();
+        await userEvent.click(file);
+        const nested = screen.getByRole("button", { name: new RegExp(sibling) });
+        await userEvent.click(nested);
+        await expect
+          .element(nested.getByRole("group"))
+          .toHaveTextContent(
+            siblingOperation === "modify" ? "+1-1" : operation === "add" ? "+2-0" : "+0-2",
+          );
+        await expect.element(screen.getByText("nested", { exact: true })).toBeVisible();
+        await expect.element(screen.getByText(expected, { exact: true })).not.toBeInTheDocument();
+      }
+    }
+  },
+);
+
 it.each(["/repo/apps/web", "/child"])(
   "opens an unopened child's session edit in %s",
   async (sessionCwd) => {
@@ -542,27 +661,40 @@ it.each(["/repo/apps/web", "/child"])(
       AsyncResult.success({ ...status, workingTree: { ...status.workingTree, rootPath: "/repo" } }),
     );
     // Claude's Edit can record a path relative to the workspace, unlike the repository's diffs.
+    const path = sessionCwd === "/child" ? "/child/src/a.ts" : "src/a.ts";
     state.toolCallItem = {
       type: "file_change",
       fileName: "src/a.ts",
-      diffStr: "--- src/a.ts\n+++ src/a.ts\n@@ -1 +1 @@\n-before\n+after\n",
+      changes: [{ path: "src/a.ts" }, { path: "src/b.ts" }],
+      diffStr:
+        "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-before\n+after\ndiff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1,2 @@\n-other\n+hidden\n+secret\n",
     };
     const target = {
       threadId: ThreadId.make("unopened-child"),
       itemId: TurnItemId.make("older-edit"),
       revision: "2026-06-20T00:00:00.000Z",
     };
-    state.session = Atom.make(
+    const session = Atom.make<AsyncResult.AsyncResult<unknown, Error>>(
       AsyncResult.success({
         files: [
           {
-            path: "src/a.ts",
-            outside: false,
-            edits: [{ ...target, sessionCwd, agent: "Idle child" }],
+            path,
+            outside: sessionCwd === "/child",
+            edits: [
+              { ...target, sessionCwd, agent: "Idle child" },
+              { ...target, sessionCwd, agent: "Idle child", itemId: TurnItemId.make("later-edit") },
+              {
+                ...target,
+                sessionCwd,
+                agent: "Other child",
+                threadId: ThreadId.make("other-child"),
+              },
+            ],
           },
         ],
       }),
     );
+    state.session = session;
     useDiffPanelStore.getState().selectSession(context.threadRef);
     await using screen = await render(
       <RegistryContext.Provider value={context.registry}>
@@ -577,27 +709,55 @@ it.each(["/repo/apps/web", "/child"])(
       </RegistryContext.Provider>,
     );
     expect(state.turnItemDetailReads).toBe(0);
-    await userEvent.click(screen.getByText("Idle child"));
-    await expect
-      .element(screen.getByRole("button", { name: "Collapse src/a.ts", exact: true }))
-      .toHaveAttribute("aria-expanded", "true");
-    expect(state.detailTarget).toMatchObject({
-      ...target,
-      environmentId: context.threadRef.environmentId,
-    });
-    await userEvent.click(screen.getByText("src/a.ts", { exact: true }));
-    if (sessionCwd === "/child") {
-      await vi.waitFor(() => expect(state.editorOpens).toEqual(["/child/src/a.ts"]));
-      expect(
-        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef),
-      ).not.toMatchObject({ activeSurfaceId: "file:src/a.ts" });
-      return;
-    }
-    await vi.waitFor(() =>
-      expect(
-        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef),
-      ).toMatchObject({ activeSurfaceId: "file:src/a.ts" }),
+    const file = screen.getByRole("button", { name: new RegExp(path) });
+    await userEvent.click(file);
+    const child = screen.getByRole("button", { name: /Idle child/ });
+    await expect.element(child).toHaveAttribute("aria-expanded", "true");
+    await expect.element(child.getByRole("group")).toHaveTextContent("+2-2");
+    await expect.element(file.getByRole("group")).toHaveTextContent("+3-3");
+    const other = screen.getByRole("button", { name: /Other child/ });
+    await expect.element(other).toHaveAttribute("aria-expanded", "true");
+    await expect.element(other.getByRole("group")).toHaveTextContent("+1-1");
+    await expect.element(screen.getByText("secret")).not.toBeInTheDocument();
+    await userEvent.click(child);
+    await expect.element(child).toHaveAttribute("aria-expanded", "false");
+    await expect.element(other).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText("after", { exact: true })).toBeVisible();
+    await userEvent.click(other);
+    await expect.element(other).toHaveAttribute("aria-expanded", "false");
+    await expect.element(child).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("after", { exact: true })).not.toBeInTheDocument();
+    await userEvent.click(other);
+    await expect.element(other).toHaveAttribute("aria-expanded", "true");
+    await expect.element(child).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("after", { exact: true })).toBeVisible();
+    await userEvent.click(other);
+    await userEvent.click(file);
+    await expect.element(file.getByRole("group")).toHaveTextContent("+3-3");
+    await expect.element(file).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(file);
+    await expect.element(child).toHaveAttribute("aria-expanded", "true");
+    await expect.element(other).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(child);
+    await act(() =>
+      context.registry.set(
+        session,
+        AsyncResult.success({
+          files: [
+            {
+              path,
+              outside: sessionCwd === "/child",
+              edits: [{ ...target, sessionCwd, agent: "Idle child" }],
+            },
+          ],
+        }),
+      ),
     );
+    await expect.element(child).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(child);
+    await expect.element(child).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(child);
+    await expect.element(child).toHaveAttribute("aria-expanded", "true");
   },
 );
 
@@ -631,6 +791,8 @@ it("selects the first matching base ref on Enter after searching", async () => {
 });
 it("skips diff, patch, status, checkpoint, and ref queries while hidden and loads them on show", async () => {
   using context = setup("origin/orphan");
+  state.config = Atom.make({ scratchWorkspaceRoot: state.project.workspaceRoot });
+  state.taskFolder = Atom.make(AsyncResult.initial());
   const path = "changed.ts";
   const metadata = preview();
   const source = {
@@ -991,4 +1153,109 @@ it("hides Latest turn in the diff scope menu until a turn completes", async () =
   await expect
     .element(screen.getByRole("button", { name: "Diff scope: Latest turn" }))
     .toBeVisible();
+});
+it("keeps session files and previews independent of the selected Git base", async () => {
+  using context = setup("unused");
+  const nested = cwd + "/api";
+  state.project = { ...state.project, trackedFolders: [{}] };
+  const status = AsyncResult.getOrThrow(context.registry.get(state.status));
+  state.statusByCwd.set(
+    nested,
+    Atom.make(
+      AsyncResult.success({
+        ...status,
+        workingTree: { ...status.workingTree, rootPath: nested },
+      }),
+    ),
+  );
+  state.taskFolder = Atom.make(
+    AsyncResult.success({
+      taskFolder: {
+        root: cwd,
+        projectIsWorktree: false,
+        repositories: [
+          { repositoryPath: "/other", name: "other", worktreePath: cwd + "/other" },
+          { repositoryPath: "/api", name: "api", worktreePath: nested },
+        ],
+      },
+    }),
+  );
+  const metadata = preview();
+  state.previews.set(
+    "main",
+    Atom.make(
+      AsyncResult.success({
+        ...metadata,
+        cwd: nested,
+        sources: metadata.sources.map((source) => ({
+          ...source,
+          files: [
+            { path: "covered.ts", previousPath: null, additions: 1, deletions: 0 },
+            { path: "git-only.ts", previousPath: null, additions: 1, deletions: 0 },
+          ],
+        })),
+      }),
+    ),
+  );
+  const store = useDiffPanelStore.getState();
+  store.selectGitRepository(context.threadRef, "/api");
+  store.selectBranchBaseRef(context.threadRef, "main");
+  store.selectSession(context.threadRef);
+  const edit = {
+    threadId: context.threadRef.threadId,
+    sessionCwd: cwd,
+    revision: "2026-06-20T00:00:00.000Z",
+  };
+  state.session = Atom.make(
+    AsyncResult.success({
+      files: ["api/covered.ts", "src/foo", "notes", "b/src/foo"].map((path) => ({
+        path,
+        outside: false,
+        edits: [{ ...edit, itemId: TurnItemId.make(path) }],
+      })),
+    }),
+  );
+  state.toolCallItem = {
+    type: "file_change",
+    fileName: "src/foo",
+    changes: [{ path: "src/foo" }, { path: "b/src/foo" }],
+    diffStr:
+      "--- a/src/foo\n+++ b/src/foo\n@@ -1 +1 @@\n-before\n+after\n--- a/b/src/foo\n+++ b/b/src/foo\n@@ -1 +1 @@\n-old\n+unrelated\n",
+  };
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <DiffPanel
+        threadRef={context.threadRef}
+        composerDraftTarget={context.threadRef}
+        workspaceMutationId="rev"
+        visible
+      />
+    </RegistryContext.Provider>,
+  );
+  await expect.element(screen.getByText("api/covered.ts")).toBeVisible();
+  await expect.element(screen.getByText(/git-only\.ts/)).not.toBeInTheDocument();
+  await act(() => store.selectBranchBaseRef(context.threadRef, null));
+  await expect.element(screen.getByText("api/covered.ts")).not.toBeInTheDocument();
+  await act(() => store.selectSession(context.threadRef));
+  await expect.element(screen.getByText("api/covered.ts")).toBeVisible();
+  await expect.element(screen.getByText(/git-only\.ts/)).not.toBeInTheDocument();
+  const file = screen.getByText("src/foo", { exact: true });
+  await userEvent.click(file);
+  await expect.element(screen.getByText("after", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("unrelated", { exact: true })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: /This thread/ }));
+  await expect.element(screen.getByText("after", { exact: true })).not.toBeInTheDocument();
+  await userEvent.click(file);
+  state.toolCallItem = { type: "file_change", fileName: "notes", newStr: "recorded notes" };
+  await userEvent.click(screen.getByText("notes", { exact: true }));
+  await expect.element(screen.getByText("recorded notes")).toBeVisible();
+  state.toolCallItem = {
+    type: "file_change",
+    fileName: "b/src/foo",
+    changes: [{ path: "b/src/foo" }, { path: "src/foo" }],
+    newStr: "ambiguous",
+  };
+  await userEvent.click(screen.getByText("b/src/foo", { exact: true }));
+  await expect.element(screen.getByText("No patch available for this selection.")).toBeVisible();
+  await expect.element(screen.getByText("ambiguous")).not.toBeInTheDocument();
 });

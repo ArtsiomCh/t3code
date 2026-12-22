@@ -27,7 +27,8 @@ function sessionPath(path: string) {
   return resolveProjectPathForDispatch(absolute, null, "win32");
 }
 
-interface Edit {
+export interface SessionEdit {
+  readonly stat?: { additions: number; deletions: number };
   readonly sessionCwd: string;
   readonly threadId: ThreadId;
   readonly itemId: TurnItemId;
@@ -36,10 +37,10 @@ interface Edit {
   readonly ordinal: number;
 }
 
-interface FileEdits {
+export interface FileEdits {
   readonly path: string;
   readonly outside: boolean;
-  readonly edits: Edit[];
+  readonly edits: SessionEdit[];
 }
 
 type Child = { threadId: ThreadId; completion: string };
@@ -69,7 +70,7 @@ export const emptySessionEditCount: SessionEditCount = {
   reconciled: false,
 };
 
-function pathKey(path: string, cwd: string) {
+export function pathKey(path: string, cwd: string) {
   return normalizeProjectPathForComparison(
     sessionPath(resolveWorkspaceFilePath(path, sessionPath(cwd))),
   );
@@ -328,6 +329,9 @@ export const loadSessionEdits = Effect.fn("loadSessionEdits")(function* (
           revision: turnItemDetailRevision(item),
           agent: projection.thread.title || threadId,
           ordinal: item.ordinal,
+          ...(paths.length === 1 && item.additions !== undefined && item.deletions !== undefined
+            ? { stat: { additions: item.additions, deletions: item.deletions } }
+            : {}),
         };
         for (const path of paths) {
           const absolute = sessionPath(resolveWorkspaceFilePath(path, base));

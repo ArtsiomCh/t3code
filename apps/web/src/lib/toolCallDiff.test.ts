@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { getDiffLineStat, getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
-import { toolCallDiff } from "./toolCallDiff";
+import { bareNullHeaderPaths, toolCallDiff } from "./toolCallDiff";
 
 describe("toolCallDiff", () => {
   it("builds a diff from the before and after snippets of a completed edit", () => {
@@ -49,6 +49,8 @@ describe("toolCallDiff", () => {
         ["@@ -1 +0,0 @@\n-content", "\n"],
         ["first\nsecond", "\n"],
         ["--- notes\nsecond", "\n"],
+        ["--- /dev/null\n+++ b/embedded.ts\n@@ -0,0 +1 @@\n+content", "\n"],
+        ["--- a/embedded.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-content", "\n"],
         ["diff --git notes\nsecond", "\n"],
         ["--- a/embedded.ts\n+++ b/embedded.ts\n@@ -1 +1 @@\n-before\n+after", "\n"],
         [
@@ -267,6 +269,38 @@ describe("toolCallDiff", () => {
   });
 
   it("preserves complete patches and unsupported provider output", () => {
+    for (const operation of ["add", "delete"]) {
+      const header = (path: string) =>
+        operation === "add"
+          ? `--- /dev/null\n+++ ${path}\n@@ -0,0 +1 @@\n+new\n`
+          : `--- ${path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n`;
+      const prefix = operation === "add" ? "b/" : "a/";
+      const paths = ["foo.ts", prefix + "foo.ts"];
+      const matches = (path: string) => paths.includes(path);
+      expect(
+        bareNullHeaderPaths(header(prefix + "foo.ts"), matches).get(prefix + "foo.ts"),
+      ).toBeNull();
+      for (const root of ["", prefix]) {
+        const diffStr = paths.map((path) => header(root + path)).join("");
+        const changes = paths.map((path) => ({ operation, path }));
+        expect(toolCallDiff({ fileName: "foo.ts", diffStr, changes }).patch).toBe(diffStr);
+        expect([...bareNullHeaderPaths(diffStr, matches).values()]).toEqual(paths);
+      }
+    }
+    const pair =
+      "--- /dev/null\n+++ b/b/new.ts\n@@ -0,0 +1 @@\n+created\n" +
+      "--- a/a/old.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n";
+    const added = { operation: "add", path: "b/new.ts" };
+    expect(
+      toolCallDiff({
+        fileName: added.path,
+        diffStr: pair,
+        changes: [added, { operation: "delete", path: "a/old.ts" }],
+      }).patch,
+    ).toBe(pair);
+    expect(toolCallDiff({ fileName: added.path, diffStr: pair, changes: [added] }).patch).toContain(
+      "+--- /dev/null",
+    );
     for (const operation of ["add", "delete"]) {
       const diffStr = [
         "diff --git a/a.ts b/a.ts",

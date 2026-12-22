@@ -50,7 +50,13 @@ import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { fetchEnvironmentThreadTranscript } from "./threadTranscriptHttp.ts";
 import { loadSessionEdits, emptySessionEditCount } from "./sessionEdits.ts";
-export { observeSessionEdits, reconcileSessionEdits } from "./sessionEdits.ts";
+export {
+  type FileEdits,
+  type SessionEdit,
+  pathKey as sessionPathKey,
+  observeSessionEdits,
+  reconcileSessionEdits,
+} from "./sessionEdits.ts";
 
 const sessionEditCounts = Atom.family((key: string) =>
   Atom.make(emptySessionEditCount).pipe(

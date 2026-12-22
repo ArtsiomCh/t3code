@@ -1819,11 +1819,11 @@ export default function DiffPanel({
       <div
         className={cn(
           "flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]",
-          session && "hidden",
           headerCommitSha !== null && "gap-0",
         )}
       >
-        {codeViewFiles.length > 0 || (isGitSelection && selectedGitSource?.files?.length) ? (
+        {!session &&
+        (codeViewFiles.length > 0 || (isGitSelection && selectedGitSource?.files?.length)) ? (
           <span className={cn("contents", narrowHeaderHidden)}>
             <DiffStatLabel
               additions={diffLineStat.additions}
@@ -1849,7 +1849,7 @@ export default function DiffPanel({
             <RefreshIcon size="sm" refreshing={isRefreshingDiff} />
           </SharedTooltipTrigger>
         )}
-        {shownFileKeys.length > 0 && (
+        {!session && shownFileKeys.length > 0 && (
           <SharedTooltipTrigger
             render={
               <Button
@@ -1869,7 +1869,7 @@ export default function DiffPanel({
             )}
           </SharedTooltipTrigger>
         )}
-        <span className={cn("contents", narrowHeaderHidden)}>
+        <span className={cn("contents", !session && narrowHeaderHidden)}>
           <ToggleGroup
             aria-label={gt`Diff layout`}
             className="shrink-0"
@@ -1924,7 +1924,7 @@ export default function DiffPanel({
         >
           <PilcrowIcon className="size-3.5" />
         </SharedTooltipTrigger>
-        {testFileCount > 0 && (
+        {!session && testFileCount > 0 && (
           <SharedTooltipTrigger
             render={
               <Toggle
@@ -1950,7 +1950,7 @@ export default function DiffPanel({
             <FlaskConicalOffIcon className="size-3.5" />
           </SharedTooltipTrigger>
         )}
-        {shownFileKeys.length > 0 && (
+        {!session && shownFileKeys.length > 0 && (
           <SharedTooltipTrigger
             render={
               <Toggle
@@ -1979,6 +1979,9 @@ export default function DiffPanel({
       ) : session && threadRef ? (
         visible && (
           <SessionEdits
+            wordWrap={wordWrap}
+            ignoreWhitespace={diffIgnoreWhitespace}
+            layout={diffLayout}
             threadRef={threadRef}
             cwd={activeCwd}
             timestampFormat={settings.timestampFormat}
