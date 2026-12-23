@@ -53,6 +53,7 @@ export function SessionEdits(props: SessionEditsProps) {
 
 function SessionEditsSnapshot(props: SessionEditsProps) {
   const { threadRef, cwd } = props;
+  const [folded, setFolded] = useState(new Set<boolean>());
   const [expanded, setExpanded] = useState(new Set<string>());
   const panel = useRef<HTMLDivElement>(null);
   const [inView, setInView] = useState(new Set<string>());
@@ -91,7 +92,7 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track file headers inside the scrolling panel, including after a fold changes layout.
   useEffect(() => {
     const root = panel.current;
-    if (!root || !data?.files.length) return;
+    if (!root || !data?.files.some((file) => !folded.has(file.outside))) return;
     const observer = new IntersectionObserver(
       (entries) => {
         setInView((current) => {
@@ -115,12 +116,13 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
       observer.disconnect();
       setInView((current) => (current.size ? new Set() : current));
     };
-  }, [data?.files]);
+  }, [data?.files, folded]);
   // Unmounting a loader leaves its cached query running. Reserve the slot until it settles.
   const pending = new Map(active);
   for (const background of [false, true]) {
     for (const file of visible) {
       if (pending.size === 3) break;
+      if (folded.has(file.outside)) continue;
       if (background ? !inView.has(file.path) : !expanded.has(file.path)) continue;
       for (const edit of file.edits) {
         const key = editKey(edit);
@@ -167,12 +169,29 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
           loaded={loaded}
         />
       ))}
-      {[false, true].map((outside) => {
+      {[true, false].map((outside) => {
         const files = visible.filter((file) => file.outside === outside);
-        if (!files?.length) return null;
+        if (!files.length) return null;
+        const open = !folded.has(outside);
         return (
           <section key={String(outside)} className="mt-4">
-            <h3 className="mb-1 font-medium">{outside ? gt`Outside project` : gt`In project`}</h3>
+            <h3 className="mb-1 font-medium">
+              <button
+                type="button"
+                className={rowClass}
+                aria-expanded={open}
+                onClick={() =>
+                  setFolded((current) => {
+                    const next = new Set(current);
+                    if (!next.delete(outside)) next.add(outside);
+                    return next;
+                  })
+                }
+              >
+                {chevron(open)}
+                {outside ? gt`Outside project` : gt`In project`}
+              </button>
+            </h3>
             {files.map((file) => (
               <SessionFile
                 key={JSON.stringify([
@@ -181,6 +200,8 @@ function SessionEditsSnapshot(props: SessionEditsProps) {
                 ])}
                 {...props}
                 file={file}
+                hidden={!open}
+                inView={inView.has(file.path)}
                 expanded={expanded.has(file.path)}
                 details={details}
                 toggle={() =>
@@ -218,8 +239,8 @@ function sessionDetail(
       (item.changes?.length
         ? item.changes.some((change) => sessionPathKey(change.path, cwd) === target)
         : sessionPathKey(item.fileName, cwd) === target),
-    preview(expanded: boolean) {
-      if (expanded && !missing && !preview) preview = indexDetail(item, cwd, messages);
+    preview(needed: boolean) {
+      if (needed && !missing && !preview) preview = indexDetail(item, cwd, messages);
       return preview;
     },
   };
@@ -241,6 +262,7 @@ function indexDetail(
   }
   if (!paths.size) paths.add(sessionPathKey(item.fileName, cwd));
   const indexes = new Map<boolean, Map<string, FileDiffMetadata[]>>();
+  const stats = new WeakMap<FileDiffMetadata[], ReturnType<typeof getDiffLineStat>>();
   const raw = new Set<boolean>();
   const nullHeaders = bareNullHeaderPaths(patch, (path, operation) => {
     const candidates = operations[operation];
@@ -251,8 +273,9 @@ function indexDetail(
     isRaw: (target: string, ignoreWhitespace: boolean) =>
       paths.size === 1 && paths.has(target) && raw.has(ignoreWhitespace),
     contentFor: (target: string) => (paths.size === 1 && paths.has(target) ? content : []),
-    filesFor(target: string, ignoreWhitespace: boolean) {
+    filesFor(target: string, ignoreWhitespace: boolean, needed: boolean) {
       let index = indexes.get(ignoreWhitespace);
+      if (!index && !needed) return [];
       if (!index) {
         index = new Map<string, FileDiffMetadata[]>();
         const parsed = getRenderablePatch(patch, "session-edits", { ignoreWhitespace }, messages);
@@ -275,6 +298,13 @@ function indexDetail(
         indexes.set(ignoreWhitespace, index);
       }
       return index.get(target) ?? [];
+    },
+    statFor(files: FileDiffMetadata[], needed: boolean) {
+      const cached = stats.get(files);
+      if (cached || !needed || truncated || !files.some((file) => file.hunks.length)) return cached;
+      const stat = getDiffLineStat(files);
+      stats.set(files, stat);
+      return stat;
     },
   };
 }
@@ -329,11 +359,22 @@ function DetailLoader({
   return null;
 }
 
+const rowClass =
+  "flex w-full items-center gap-2 rounded px-2 py-2 text-left hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring";
+const chevron = (open: boolean) => (
+  <ChevronRightIcon
+    aria-hidden
+    className={open ? "size-3.5 shrink-0 rotate-90" : "size-3.5 shrink-0 rtl:rotate-180"}
+  />
+);
+
 function SessionFile({
   threadRef,
   file,
   cwd,
   expanded,
+  hidden,
+  inView,
   toggle,
   timestampFormat,
   details,
@@ -343,6 +384,8 @@ function SessionFile({
 }: SessionEditsProps & {
   file: FileEdits;
   expanded: boolean;
+  hidden: boolean;
+  inView: boolean;
   toggle: () => void;
   details: ReadonlyMap<string, Detail>;
 }) {
@@ -350,17 +393,19 @@ function SessionFile({
   const theme = useRenderedAppearance();
   const diffTheme = useDiffThemeName(theme);
   const [collapsed, setCollapsed] = useState(new Set<string>());
+  if (hidden) return null;
   const target = sessionPathKey(file.path, cwd ?? "");
   const rows = file.edits.map((edit) => {
     const key = editKey(edit);
     const detail = details.get(key);
     const pending = detail === undefined || detail === "retry";
-    const preview = pending ? undefined : detail?.preview(expanded);
-    const files = preview?.filesFor(target, ignoreWhitespace) ?? [];
-    const stat =
-      files.some((value) => value.hunks.length > 0) && !preview?.truncated
-        ? getDiffLineStat(files)
-        : edit.stat;
+    const needed = expanded || (inView && (ignoreWhitespace || !edit.stat));
+    const preview = pending ? undefined : detail?.preview(needed);
+    const files =
+      preview && (expanded || !preview.truncated)
+        ? preview.filesFor(target, ignoreWhitespace, needed)
+        : [];
+    const stat = preview?.statFor(files, needed) ?? edit.stat;
     return {
       key,
       edit,
@@ -380,18 +425,21 @@ function SessionFile({
     if (group) group.push(row);
     else groups.set(row.edit.threadId, [row]);
   }
-  const stats = (entries: typeof rows) => {
+  const stats = (entries: typeof rows, allowPartial: boolean) => {
     let additions = 0;
     let deletions = 0;
+    let known = false;
     for (const row of entries) {
+      if (!row.stat && row.missing && allowPartial) continue;
       if (!row.stat)
         return expanded && entries.some((entry) => !entry.stat && entry.pending) ? (
           <span className="text-muted-foreground">…</span>
         ) : null;
+      known = true;
       additions += row.stat.additions;
       deletions += row.stat.deletions;
     }
-    return entries.length ? (
+    return known ? (
       <DiffStatLabel className="shrink-0" additions={additions} deletions={deletions} />
     ) : null;
   };
@@ -405,7 +453,7 @@ function SessionFile({
         : entries.every((entry) => entry.missing)
           ? gt`No diff recorded`
           : null;
-    const totals = stats(entries);
+    const totals = stats(entries, missing && mixed);
     if (!label && !totals) return null;
     return (
       <span className="ms-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
@@ -414,14 +462,6 @@ function SessionFile({
       </span>
     );
   };
-  const rowClass =
-    "flex w-full items-center gap-2 rounded px-2 py-2 text-left hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring";
-  const chevron = (open: boolean) => (
-    <ChevronRightIcon
-      aria-hidden
-      className={open ? "size-3.5 shrink-0 rotate-90" : "size-3.5 shrink-0 rtl:rotate-180"}
-    />
-  );
   return (
     <div className="border-t border-border/60">
       <button

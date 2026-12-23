@@ -223,6 +223,7 @@ function setup(failedBaseRef: string | null) {
       gitRepositoryPathByThreadKey: {},
     });
     useDiffPanelSessionStore.setState({
+      ignoreWhitespace: null,
       collapsedFileKeysByScopeKey: {},
       knownFileKeysByScopeKey: {},
     });
@@ -634,10 +635,10 @@ it.each([
         />
       </RegistryContext.Provider>,
     );
-    await userEvent.click(screen.getByRole("button", { name: path, exact: true }));
+    const file = screen.getByRole("button", { name: new RegExp("^" + path) });
+    await userEvent.click(file);
     await expect.element(screen.getByText(expected, { exact: true })).toBeVisible();
     if (operation) {
-      const file = screen.getByRole("button", { name: new RegExp("^" + path) });
       await expect
         .element(file.getByRole("group"))
         .toHaveTextContent(operation === "add" ? "+1-0" : "+0-1");
@@ -661,7 +662,9 @@ it.each([
 
 it("checks visible edits before expansion and prioritizes opened files over background reads", async () => {
   using context = setup("origin/orphan");
+  useDiffPanelSessionStore.getState().setIgnoreWhitespace(true);
   const edit = (id: string) => ({
+    ...(id === "48" ? { stat: { additions: 1, deletions: 1 } } : {}),
     sessionCwd: cwd,
     threadId: context.threadRef.threadId,
     itemId: TurnItemId.make(id),
@@ -672,7 +675,7 @@ it("checks visible edits before expansion and prioritizes opened files over back
     AsyncResult.success({
       files: paths.map((path) => ({
         path,
-        outside: false,
+        outside: path === "first",
         edits: path === "last" ? [edit("49"), edit("patch")] : [edit(path)],
       })),
     }),
@@ -687,6 +690,11 @@ it("checks visible edits before expansion and prioritizes opened files over back
   }
   state.items.set("3", new Error("Persistent failure"));
   state.items.set("4", new Error("Background request failed"));
+  state.items.set("48", {
+    type: "file_change",
+    fileName: "48",
+    diffStr: "--- a/48\n+++ b/48\n@@ -1 +1 @@\n-before\n+  before\n",
+  });
   state.items.set("49", {
     type: "file_change",
     status: "completed",
@@ -737,6 +745,13 @@ it("checks visible edits before expansion and prioritizes opened files over back
   );
   const first = screen.getByRole("button", { name: /first No diff recorded/ });
   await expect.element(first).toHaveAttribute("aria-expanded", "false");
+  const outside = screen.getByRole("button", { name: "Outside project" });
+  const inside = screen.getByRole("button", { name: "In project" });
+  await expect.element(outside).toHaveAttribute("aria-expanded", "true");
+  await expect.element(inside).toHaveAttribute("aria-expanded", "true");
+  expect(outside.element().compareDocumentPosition(inside.element())).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING,
+  );
   expect(requests).toEqual(["first", "0", "1", "2"]);
   for (const name of ["24", "40", "3"]) {
     const header = screen.getByRole("button", { name, exact: true });
@@ -745,7 +760,16 @@ it("checks visible edits before expansion and prioritizes opened files over back
   }
   await userEvent.click(screen.getByRole("button", { name: "7", exact: true }));
   expect(outstanding).toBe(3);
+  await userEvent.click(inside);
+  await expect.element(inside).toHaveAttribute("aria-expanded", "false");
+  await expect.element(first).toBeVisible();
   gates.get("0")!.resolve();
+  await vi.waitFor(() => expect(outstanding).toBe(2));
+  await userEvent.click(outside);
+  await expect.element(first).not.toBeInTheDocument();
+  expect(requests).toEqual(["first", "0", "1", "2"]);
+  await userEvent.click(inside);
+  await expect.element(outside).toHaveAttribute("aria-expanded", "false");
   await expect
     .element(screen.getByText("This file change was recorded without a diff."))
     .toBeVisible();
@@ -781,6 +805,7 @@ it("checks visible edits before expansion and prioritizes opened files over back
   gates.get("patch")!.resolve();
   const last = screen.getByRole("button", { name: /last Some edits have no diff/ });
   await expect.element(last).toHaveAttribute("aria-expanded", "false");
+  await expect.element(last.getByRole("group")).toHaveTextContent("+1-1");
   await userEvent.click(last);
   await expect.element(screen.getByText("after", { exact: true })).toBeVisible();
   await expect
@@ -788,6 +813,16 @@ it("checks visible edits before expansion and prioritizes opened files over back
     .toBeVisible();
   await userEvent.click(last);
   await expect.element(last).toHaveAttribute("aria-expanded", "false");
+  const whitespace = screen.getByRole("button", { name: /^48 / });
+  const counts = whitespace.getByRole("group");
+  await expect.element(whitespace).toHaveAttribute("aria-expanded", "false");
+  await expect.element(counts).toHaveTextContent("+0-0");
+  await userEvent.click(whitespace);
+  await expect.element(whitespace).toHaveAttribute("aria-expanded", "true");
+  await expect.element(counts).toHaveTextContent("+0-0");
+  await userEvent.click(screen.getByRole("button", { name: "Show whitespace changes" }));
+  await expect.element(counts).toHaveTextContent("+1-1");
+  expect(requests.filter((id) => id === "48")).toHaveLength(1);
   expect(peak).toBe(3);
 });
 
@@ -852,6 +887,7 @@ it.each(["/repo/apps/web", "/child"])(
       </RegistryContext.Provider>,
     );
     const file = screen.getByRole("button", { name: new RegExp(path) });
+    await expect.element(file.getByRole("group")).toHaveTextContent("+3-3");
     await userEvent.click(file);
     const child = screen.getByRole("button", { name: /Idle child/ });
     await expect.element(child).toHaveAttribute("aria-expanded", "true");
